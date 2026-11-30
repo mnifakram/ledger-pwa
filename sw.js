@@ -1,7 +1,8 @@
 // Caches the app shell so the app opens instantly and even offline.
 // Data calls to Supabase always go to the network.
-const VERSION = "ledger-v1";
+const VERSION = "ledger-v2";
 const SHELL = [
+  "js/csvimport.js",
   "./", "index.html", "styles.css", "config.js", "js/app.js", "js/store.js", "js/ledger.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png",
 ];

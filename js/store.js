@@ -31,8 +31,17 @@ async function supabaseStore() {
     data[kind] = data[kind].filter((x) => x.id !== id);
   }
 
+  async function insertMany(kind, rows) {
+    const out = [];
+    for (let i = 0; i < rows.length; i += 500) {
+      const r = check(await sb.from(tables[kind]).insert(rows.slice(i, i + 500)).select());
+      data[kind].push(...r); out.push(...r);
+    }
+    return out;
+  }
+
   return {
-    data,
+    data, insertMany,
     async session() {
       const { data: d } = await sb.auth.getSession();
       return d.session ? { email: d.session.user.email } : null;
@@ -101,6 +110,10 @@ function localStore() {
     async insert(kind, row) {
       const r = { id: uid(), created_at: new Date().toISOString(), ...row };
       data[kind].push(r); save(); return r;
+    },
+    async insertMany(kind, rows) {
+      const out = rows.map((row) => ({ id: uid(), created_at: new Date().toISOString(), ...row }));
+      data[kind].push(...out); save(); return out;
     },
     async update(kind, id, patch) {
       let r; data[kind] = data[kind].map((x) => (x.id === id ? (r = { ...x, ...patch }) : x)); save(); return r;

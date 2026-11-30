@@ -1,5 +1,6 @@
 import { createStore, isDemo } from "./store.js";
 import { debts, positionsFor, formatMoney, toCSV } from "./ledger.js";
+import * as CSV from "./csvimport.js";
 
 // ------------------------------------------------------------------ state & helpers
 const $app = document.getElementById("app");
@@ -70,6 +71,9 @@ const icon = {
   building: '<svg viewBox="0 0 24 24"><path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16M16 9h2a2 2 0 0 1 2 2v10M2 21h20M8 7h4M8 11h4M8 15h4"/></svg>',
   card: '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>',
   x: '<svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>',
+  upload: '<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>',
+  file: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
 };
 const avatar = (p) => `<span class="avatar ${p?.kind === "company" ? "co" : ""} ${p?.is_me ? "me" : ""}">${p?.kind === "company" ? icon.building : esc((p?.name || "?").trim()[0]?.toUpperCase())}</span>`;
 
@@ -139,6 +143,7 @@ function renderAuth(msg = "") {
 
 // ------------------------------------------------------------------ main shell
 function render() {
+  if (state.tab === "import") return renderImport();
   const titles = { balances: "Balances", transactions: "Transactions", parties: "Parties" };
   const views = { balances: viewBalances, transactions: viewTransactions, parties: viewParties };
   $app.innerHTML = `
@@ -168,6 +173,7 @@ function bindView() {
   main.querySelectorAll("[data-party]").forEach((b) => (b.onclick = () => partySheet(party(b.dataset.party))));
   main.querySelector("#addParty")?.addEventListener("click", () => partySheet());
   main.querySelector("#addFirstTx")?.addEventListener("click", () => txSheet());
+  main.querySelectorAll(".openImport").forEach((b) => (b.onclick = openImport));
   const fp = main.querySelector("#fParty"), fc = main.querySelector("#fCur");
   if (fp) fp.onchange = () => { state.txFilter.party = fp.value; render(); };
   if (fc) fc.onchange = () => { state.txFilter.currency = fc.value; render(); };
@@ -260,9 +266,10 @@ function viewTransactions() {
       <select id="fParty" aria-label="Filter by party"><option value="">All parties</option>${sortedParties().map((p) => `<option value="${p.id}" ${p.id === fp ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
       <select id="fCur" aria-label="Filter by currency"><option value="">All currencies</option>${usedCurrencies().map((c) => `<option ${c === fc ? "selected" : ""}>${c}</option>`).join("")}</select>
     </div>`;
+  const importBtn = `<button class="btn ghost block openImport">${icon.upload} Import bank CSV</button>`;
   if (!D().transactions.length)
-    return `<div class="empty">${icon.list}<h2>No transactions yet</h2><p>Tap + to log money moving between two parties.</p><button class="btn primary" id="addFirstTx">Add transaction</button></div>`;
-  return filters + (list.length ? `<div class="tx-list">${groupByDate(list)}</div>` : `<div class="empty slim"><p>No transactions match these filters.</p></div>`);
+    return `<div class="empty">${icon.list}<h2>No transactions yet</h2><p>Tap + to log money moving between two parties, or import a bank or card statement.</p><button class="btn primary" id="addFirstTx">Add transaction</button><button class="btn openImport">${icon.upload} Import bank CSV</button></div>`;
+  return importBtn + filters +(list.length ? `<div class="tx-list">${groupByDate(list)}</div>` : `<div class="empty slim"><p>No transactions match these filters.</p></div>`);
 }
 
 function viewParties() {
@@ -488,11 +495,13 @@ function menuSheet() {
     <div class="sheet-h"><h2>Ledger</h2><button class="icon-btn" data-close aria-label="Close">${icon.x}</button></div>
     <p class="muted">Signed in as <b>${esc(state.user?.email)}</b>${isDemo ? " (demo)" : ""}</p>
     ${state.installPrompt ? `<button class="btn primary block" id="install">Install app on this device</button>` : `<p class="small muted">To install: in Safari tap Share → <b>Add to Home Screen</b>; in Chrome tap ⋮ → <b>Install app</b>.</p>`}
+    <button class="btn block" id="import">${icon.upload} Import bank CSV</button>
     <button class="btn block" id="export">Export transactions (CSV)</button>
     <button class="btn block" id="reload">Refresh data</button>
     <button class="btn danger block" id="logout">Log out</button>
     <p class="small muted center">Rule: money going A → B means B owes A.</p>`);
   el.querySelector("#install")?.addEventListener("click", async () => { state.installPrompt.prompt(); state.installPrompt = null; closeSheet(); });
+  el.querySelector("#import").onclick = () => { closeSheet(); openImport(); };
   el.querySelector("#export").onclick = () => {
     const blob = new Blob([toCSV(D())], { type: "text/csv" });
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: `ledger-${today()}.csv` });
@@ -500,6 +509,243 @@ function menuSheet() {
   };
   el.querySelector("#reload").onclick = async (e) => { try { await busy(e.currentTarget, () => state.store.load()); closeSheet(); render(); toast("Up to date", "ok"); } catch {} };
   el.querySelector("#logout").onclick = async () => { await state.store.signOut(); state.user = null; state.authMode = "login"; closeSheet(); renderAuth(); };
+}
+
+// ------------------------------------------------------------------ bulk CSV import
+// Flow: choose who paid (party + account) → load CSV → assign each row to a party → import.
+// Money-out rows: source → assigned party (they owe the source).
+// Money-in rows (refunds, payments onto the card): assigned party → source.
+const LS = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+
+function openImport() {
+  const last = LS.get("ledger.import.last", {});
+  const src = party(last.fromParty) ? last.fromParty : (D().parties.find((p) => p.kind === "company") || me())?.id;
+  state.imp = {
+    fromParty: src, fromAccount: account(last.fromAccount)?.party_id === src ? last.fromAccount : "", newAccount: "",
+    currency: last.currency || localStorage.getItem("ledger.lastCurrency") || "TND",
+    fileName: "", headers: null, body: null, map: null, dateFmt: "dmy", dec: ".", outSign: "neg",
+    items: null, skipped: [], assign: {}, filter: "all",
+  };
+  state.tab = "import"; render(); window.scrollTo(0, 0);
+}
+
+function rebuildItems() {
+  const m = state.imp;
+  const { items, skipped } = CSV.buildItems(m.body, m.map, { dateFmt: m.dateFmt, dec: m.dec, outSign: m.outSign, defaultCurrency: m.currency });
+  m.items = items; m.skipped = skipped;
+  markDuplicates();
+}
+function markDuplicates() {
+  const m = state.imp; if (!m.items) return;
+  const seen = new Set(D().transactions
+    .filter((t) => t.from_party === m.fromParty || t.to_party === m.fromParty)
+    .map((t) => `${t.tx_date}|${Math.round(Number(t.amount) * 1000)}|${t.currency}|${(t.note || "").toLowerCase()}`));
+  m.items.forEach((it) => {
+    it.dup = seen.has(`${it.date}|${Math.round(it.amount * 1000)}|${it.currency}|${it.desc.toLowerCase()}`);
+    if (it.dup && !(it.idx in m.assign)) m.assign[it.idx] = "";
+  });
+}
+
+async function loadImportFile(file) {
+  const m = state.imp;
+  const text = await file.text();
+  const rows = CSV.parseCSV(text);
+  if (rows.length < 2) return toast("That file doesn't look like a CSV with transactions.", "error");
+  const h = CSV.detectHeader(rows);
+  m.headers = rows[h].map((c, i) => c || `Column ${i + 1}`);
+  m.body = rows.slice(h + 1).filter((r) => r.length > 1);
+  m.fileName = file.name; m.assign = {};
+  const saved = LS.get(`ledger.import.map.${m.headers.join("|")}`, null);
+  if (saved) Object.assign(m, saved);
+  else {
+    m.map = CSV.guessColumns(m.headers, m.body);
+    const amtCols = [m.map.amount, m.map.debit, m.map.credit].filter((i) => i >= 0);
+    m.dec = CSV.detectDecimal(m.body.flatMap((r) => amtCols.map((i) => r[i]).filter(Boolean)));
+    m.dateFmt = CSV.detectDateFormat(m.body.map((r) => r[m.map.date]));
+    m.outSign = CSV.detectOutSign(m.body, m.map, m.dec);
+  }
+  rebuildItems();
+  if (!m.items.length) toast("No rows with a date and amount found — check the column settings.", "error");
+  render();
+}
+
+function impPartyOptions(selected, exclude) {
+  return `<option value="">— skip —</option>` + sortedParties().filter((p) => p.id !== exclude)
+    .map((p) => `<option value="${p.id}" ${p.id === selected ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+}
+
+function impItemHTML(it) {
+  const m = state.imp, a = m.assign[it.idx] ?? "";
+  return `<div class="imp-row ${a ? "set" : ""}" data-row="${it.idx}">
+      <div class="imp-top"><span class="small muted">${esc(it.date)}${it.dup ? ' <span class="tag warn">already imported?</span>' : ""}</span>
+        <span class="amt ${it.dir === "out" ? "neg" : "pos"}">${it.dir === "out" ? "−" : "+"}${money(it.amount, it.currency)}</span></div>
+      <div class="imp-desc">${esc(it.desc) || '<span class="muted">(no description)</span>'}</div>
+      <label class="imp-assign"><span>${it.dir === "out" ? "Spent by / went to" : "Money came from"}</span>
+        <select data-assign="${it.idx}">${impPartyOptions(a, m.fromParty)}</select></label>
+    </div>`;
+}
+
+function impVisibleItems() {
+  const m = state.imp;
+  return m.items.filter((it) => m.filter === "all" || (m.filter === "todo" ? !m.assign[it.idx] : !!m.assign[it.idx]));
+}
+
+function impCounts() {
+  const m = state.imp;
+  const assigned = m.items.filter((it) => m.assign[it.idx]);
+  return { assigned, total: m.items.length };
+}
+
+function updateImpFooter() {
+  const f = document.getElementById("impFoot"); if (!f) return;
+  const { assigned, total } = impCounts();
+  f.querySelector(".count").textContent = `${assigned.length} of ${total} rows assigned`;
+  const b = f.querySelector("#impGo");
+  b.disabled = !assigned.length; b.textContent = assigned.length ? `Review & import ${assigned.length}` : "Assign rows to import";
+}
+
+function renderImport() {
+  const m = state.imp;
+  if (!m) { state.tab = "transactions"; return render(); }
+  const accs = D().accounts.filter((a) => a.party_id === m.fromParty);
+  const colSel = (key, label, allowNone = true) => `<label>${label}<select data-col="${key}">
+      ${allowNone ? `<option value="-1">— none —</option>` : ""}${m.headers.map((h, i) => `<option value="${i}" ${m.map[key] === i ? "selected" : ""}>${esc(h)}</option>`).join("")}</select></label>`;
+  const splitMode = m.map && (m.map.debit >= 0 || m.map.credit >= 0);
+  const sample = m.body?.[0] || [];
+
+  $app.innerHTML = `
+    <header class="top">
+      <button class="icon-btn" id="impBack" aria-label="Back">${icon.back}</button>
+      <h1 class="h-sm">Import bank CSV</h1><span style="width:40px"></span>
+    </header>
+    ${isDemo ? '<div class="demo-bar">Demo mode — data saved in this browser only</div>' : ""}
+    <main id="main" class="imp">
+      <section class="card stack-form">
+        <h3 class="step">1 · Whose statement is this?</h3>
+        <label>Paid from (party)<select id="impParty">${sortedParties().map((p) => `<option value="${p.id}" ${p.id === m.fromParty ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+        <label>Account or card<select id="impAcc"><option value="">— none —</option>${accs.map((a) => `<option value="${a.id}" ${a.id === m.fromAccount ? "selected" : ""}>${esc(a.name)}</option>`).join("")}<option value="__new" ${m.fromAccount === "__new" ? "selected" : ""}>+ New account…</option></select></label>
+        <input id="impNewAcc" placeholder="New account name, e.g. Capital One Spark" value="${esc(m.newAccount)}" ${m.fromAccount === "__new" ? "" : "hidden"}>
+        <label>Statement currency<select id="impCur">${currencyOptions(m.currency).replace('<option value="__other">Other…</option>', "")}</select></label>
+        <label class="btn ${m.items ? "" : "primary"} block file-btn">${icon.file} ${m.fileName ? esc(m.fileName) + " — change" : "Choose CSV file"}<input type="file" id="impFile" accept=".csv,text/csv,text/plain,.txt"></label>
+        ${m.items ? `<p class="small muted">${m.items.length} transactions found${m.skipped.length ? ` · ${m.skipped.length} rows ignored (no date or amount)` : ""}</p>` : `<p class="small muted">Export your bank or card statement as CSV, then choose it here. Excel files: save as CSV first.</p>`}
+      </section>
+
+      ${m.items ? `
+      <details class="card cols" ${m.items.length ? "" : "open"}>
+        <summary><b>Columns &amp; formats</b> <span class="small muted">— auto-detected, tap to adjust</span></summary>
+        <div class="grid2">
+          ${colSel("date", "Date", false)}
+          ${colSel("desc", "Description")}
+          ${colSel("amount", "Amount (signed)")}
+          ${colSel("debit", "Debit / money out")}
+          ${colSel("credit", "Credit / money in")}
+          ${colSel("currency", "Currency column")}
+          <label>Date format<select data-opt="dateFmt">
+            ${[["dmy", "Day/Month/Year"], ["mdy", "Month/Day/Year"], ["ymd", "Year-Month-Day"]].map(([v, l]) => `<option value="${v}" ${m.dateFmt === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label>Number format<select data-opt="dec">
+            <option value="." ${m.dec === "." ? "selected" : ""}>1,234.56</option><option value="," ${m.dec === "," ? "selected" : ""}>1.234,56</option></select></label>
+          ${splitMode ? "" : `<label>Spending appears as<select data-opt="outSign">
+            <option value="neg" ${m.outSign === "neg" ? "selected" : ""}>Negative (−45.00)</option><option value="pos" ${m.outSign === "pos" ? "selected" : ""}>Positive (45.00)</option></select></label>`}
+        </div>
+        <p class="small muted">First row: ${sample.map((c) => esc(c)).join(" · ")}</p>
+      </details>
+
+      <section class="card stack-form">
+        <h3 class="step">2 · Who is each transaction for?</h3>
+        <p class="small muted">Money out of ${esc(nm(m.fromParty))} goes <b>to</b> the party you pick, so that party owes ${esc(nm(m.fromParty))}. Money in (refunds, payments onto the card) comes <b>from</b> the party you pick. Rows left on “skip” aren't imported.</p>
+        <div class="row2 bulk">
+          <select id="bulkParty" aria-label="Party for all unassigned rows">${impPartyOptions("", m.fromParty).replace("— skip —", "Set all unassigned to…")}</select>
+          <button class="btn" id="bulkApply">Apply</button>
+        </div>
+        <div class="row-links"><button class="link" id="impNewParty">+ New party</button><button class="link" id="impClear">Clear all</button></div>
+      </section>
+
+      <div class="seg" id="impFilter">
+        ${[["all", "All"], ["todo", "Unassigned"], ["done", "Assigned"]].map(([v, l]) => `<button data-f="${v}" class="${m.filter === v ? "on" : ""}">${l}</button>`).join("")}
+      </div>
+      <div id="impList" class="imp-list">${impVisibleItems().map(impItemHTML).join("") || '<div class="empty slim"><p>Nothing here.</p></div>'}</div>` : ""}
+    </main>
+    ${m.items ? `<div class="imp-foot" id="impFoot"><span class="count small muted"></span><button class="btn primary" id="impGo"></button></div>` : ""}`;
+
+  const $ = (s) => document.getElementById(s);
+  $("impBack").onclick = () => { state.imp = null; state.tab = "transactions"; render(); };
+  $("impParty").onchange = (e) => {
+    m.fromParty = e.target.value; m.fromAccount = "";
+    for (const k in m.assign) if (m.assign[k] === m.fromParty) m.assign[k] = "";
+    markDuplicates(); render();
+  };
+  $("impAcc").onchange = (e) => { m.fromAccount = e.target.value; $("impNewAcc").hidden = m.fromAccount !== "__new"; if (!$("impNewAcc").hidden) $("impNewAcc").focus(); };
+  $("impNewAcc").oninput = (e) => (m.newAccount = e.target.value);
+  $("impCur").onchange = (e) => { m.currency = e.target.value; if (m.items) { rebuildItems(); render(); } };
+  $("impFile").onchange = async (e) => { const f = e.target.files[0]; if (f) { try { await loadImportFile(f); } catch (err) { toast(friendlyError(err), "error"); } } };
+  if (!m.items) return;
+
+  document.querySelectorAll("[data-col]").forEach((s) => (s.onchange = () => {
+    m.map[s.dataset.col] = Number(s.value);
+    if (s.dataset.col === "amount" && m.map.amount >= 0) { m.map.debit = -1; m.map.credit = -1; }
+    if ((s.dataset.col === "debit" || s.dataset.col === "credit") && Number(s.value) >= 0) m.map.amount = -1;
+    rebuildItems(); render();
+  }));
+  document.querySelectorAll("[data-opt]").forEach((s) => (s.onchange = () => { m[s.dataset.opt] = s.value; rebuildItems(); render(); }));
+  $("impList").addEventListener("change", (e) => {
+    const s = e.target.closest("[data-assign]"); if (!s) return;
+    m.assign[s.dataset.assign] = s.value;
+    s.closest(".imp-row").classList.toggle("set", !!s.value);
+    updateImpFooter();
+  });
+  $("bulkApply").onclick = () => {
+    const v = $("bulkParty").value; if (!v) return toast("Choose a party first.", "error");
+    let n = 0; m.items.forEach((it) => { if (!m.assign[it.idx] && !it.dup) { m.assign[it.idx] = v; n++; } });
+    render(); toast(`${n} row${n === 1 ? "" : "s"} set to ${nm(v)}`, "ok");
+  };
+  $("impClear").onclick = () => { m.assign = {}; markDuplicates(); render(); };
+  $("impNewParty").onclick = () => partySheet();
+  document.querySelectorAll("#impFilter [data-f]").forEach((b) => (b.onclick = () => { m.filter = b.dataset.f; render(); }));
+  $("impGo").onclick = importReview;
+  updateImpFooter();
+}
+
+function importReview() {
+  const m = state.imp;
+  const { assigned } = impCounts();
+  if (m.fromAccount === "__new" && !m.newAccount.trim()) return toast("Type the new account's name (step 1).", "error");
+  // Totals per counterparty, per direction, per currency
+  const sum = new Map();
+  for (const it of assigned) {
+    const k = `${m.assign[it.idx]}|${it.dir}|${it.currency}`;
+    sum.set(k, (sum.get(k) || 0) + Math.round(it.amount * 1000));
+  }
+  const lines = [...sum.entries()].sort().map(([k, u]) => {
+    const [pid, dir, cur] = k.split("|");
+    return `<li><span>${dir === "out" ? `${esc(nm(m.fromParty))} ${icon.arrow} <b>${esc(nm(pid))}</b>` : `<b>${esc(nm(pid))}</b> ${icon.arrow} ${esc(nm(m.fromParty))}`}</span><span class="amt">${money(u / 1000, cur)}</span></li>`;
+  }).join("");
+  const accName = m.fromAccount === "__new" ? m.newAccount.trim() : account(m.fromAccount)?.name;
+  const el = openSheet(`
+    <div class="sheet-h"><h2>Import ${assigned.length} transaction${assigned.length === 1 ? "" : "s"}?</h2><button class="icon-btn" data-close aria-label="Close">${icon.x}</button></div>
+    <p class="small muted">From ${esc(nm(m.fromParty))}${accName ? ` · ${icon.card} ${esc(accName)}` : ""}.${m.items.length - assigned.length ? ` ${m.items.length - assigned.length} row${m.items.length - assigned.length === 1 ? "" : "s"} will be skipped.` : ""}</p>
+    <ul class="sum-list">${lines}</ul>
+    <button class="btn primary block" id="impConfirm">Import</button>`);
+  el.querySelector("#impConfirm").onclick = async (e) => {
+    const btn = e.currentTarget;
+    try {
+      const n = await busy(btn, async () => {
+        let accId = m.fromAccount || null;
+        if (accId === "__new") { accId = (await state.store.insert("accounts", { party_id: m.fromParty, name: m.newAccount.trim() })).id; m.fromAccount = accId; }
+        const rows = assigned.map((it) => {
+          const other = m.assign[it.idx];
+          return it.dir === "out"
+            ? { tx_date: it.date, from_party: m.fromParty, from_account: accId, to_party: other, to_account: null, amount: it.amount, currency: it.currency, note: it.desc || null }
+            : { tx_date: it.date, from_party: other, from_account: null, to_party: m.fromParty, to_account: accId, amount: it.amount, currency: it.currency, note: it.desc || null };
+        });
+        await state.store.insertMany("transactions", rows);
+        LS.set("ledger.import.last", { fromParty: m.fromParty, fromAccount: accId, currency: m.currency });
+        LS.set(`ledger.import.map.${m.headers.join("|")}`, { map: m.map, dateFmt: m.dateFmt, dec: m.dec, outSign: m.outSign });
+        return rows.length;
+      });
+      closeSheet(); state.imp = null; state.tab = "transactions"; state.txFilter = { party: "", currency: "" };
+      render(); window.scrollTo(0, 0); toast(`Imported ${n} transaction${n === 1 ? "" : "s"}`, "ok");
+    } catch {}
+  };
 }
 
 // ------------------------------------------------------------------ PWA hooks

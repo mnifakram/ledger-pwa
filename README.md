@@ -9,6 +9,7 @@ A mobile-first PWA that traces money moving between **parties** (you, family, pa
 - Parties (person or company), each with its own accounts/cards (e.g. *Capital One Spark business* owned by the company)
 - Transactions: date, from party (+ account), to party (+ account), amount, currency, note. Parties and accounts can be created inline while logging a transaction.
 - Balances: per-party view ("Owed to you / You owe" by currency), plus an all-parties "Who owes whom" view; tap any pair to see its history and pre-fill a settlement
+- **Bulk import from bank/card CSV:** pick who paid (party + account), load the statement, then choose for each row who it was for. Columns, date and number formats are auto-detected (US and Tunisian bank formats, Debit/Credit or signed amounts) and remembered per bank. Money-in rows (refunds, card payments) are recorded in reverse, and rows already imported are flagged.
 - Filters by party and currency, CSV export, installable to the home screen, works offline for viewing the app shell
 
 ## Setup (about 10 minutes)
@@ -45,6 +46,7 @@ python3 -m http.server 8080   # then open http://localhost:8080
 - `index.html`, `styles.css`: the app shell
 - `js/app.js`: UI (screens and forms)
 - `js/ledger.js`: balance logic. Amounts are summed in thousandths, so TND's 3 decimals stay exact.
+- `js/csvimport.js`: bank CSV parsing (delimiter, header row, dates, amounts)
 - `js/store.js`: data layer (Supabase, or localStorage in demo mode)
 - `sw.js`, `manifest.webmanifest`, `icons/`: PWA install and offline support
 - `supabase/schema.sql`: database tables and security policies
